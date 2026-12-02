@@ -12,9 +12,11 @@ Features:
 import asyncio
 import base64
 import csv
+import ctypes
 import json
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -32,14 +34,19 @@ SETTINGS_FILE = HISTORY_DIR / "settings.json"
 
 DEFAULT_SETTINGS = {
     "model_folder": str(Path.home() / "local-models"),
+    "mmproj_folder": "",
+    "mmproj_enabled": True,
     "model_path": "",
     "mmproj_path": "",
     "n_ctx": 4096,
     "n_gpu_layers": -1,
+    "n_parallel": 1,
+    "cpu_only": False,
     "n_threads": 3,
     "temperature": 0.7,
     "top_p": 0.95,
     "repeat_penalty": 1.1,
+    "use_jinja": True,
     "max_tokens": 2048,
     "system_prompt": "You are a helpful, harmless, and honest assistant.",
     "effort": "Medium",
@@ -52,11 +59,80 @@ DEFAULT_SETTINGS = {
 }
 
 
-def scan_gguf_models(folder: str) -> list[Path]:
+def scan_gguf_models(folder: str, exclude_mmproj: bool = False) -> list[Path]:
     """Return all .gguf files in folder (and one level deep), sorted by name."""
     p = Path(folder).expanduser()
-    return sorted(p.glob("*.gguf")) + sorted(p.glob("*/*.gguf"))
+    files = sorted(p.glob("*.gguf")) + sorted(p.glob("*/*.gguf"))
+    if exclude_mmproj:
+        files = [f for f in files if "mmproj" not in f.stem.lower()]
+    return files
 
+
+_STRIP_TOKENS = {
+    "mmproj", "gguf", "f16", "f32", "bf16", "q2", "q3", "q4", "q5", "q6", "q8",
+    "k", "s", "m", "l", "xs", "xxs", "xl", "iq1", "iq2", "iq3", "iq4",
+    "uncensored", "instruct", "chat", "it", "ggml", "model", "vision", "audio",
+}
+
+
+def _tokenize_model_name(name: str) -> list[str]:
+    cleaned = re.sub(r"([a-zA-Z])(\d)|(\d)([a-zA-Z])", r"\1\3 \2\4", name.lower())
+    raw_tokens = [t for t in re.split(r"[^a-z0-9]+", cleaned) if t]
+    filtered = [t for t in raw_tokens if t not in _STRIP_TOKENS and not re.fullmatch(r"[qki]\d+", t)]
+    return filtered or raw_tokens
+
+
+def find_matching_mmproj(model_path: str, mmproj_folder: str) -> str:
+    """Automatically find the best matching mmproj .gguf in mmproj_folder for model_path."""
+    if not mmproj_folder or not str(mmproj_folder).strip():
+        return ""
+    candidates = scan_gguf_models(mmproj_folder)
+    if not candidates:
+        return ""
+    mmproj_named = [c for c in candidates if "mmproj" in c.stem.lower()]
+    pool = mmproj_named if mmproj_named else candidates
+    if len(pool) == 1:
+        return str(pool[0])
+    if not model_path:
+        return str(pool[0])
+
+    model_tokens = set(_tokenize_model_name(Path(model_path).stem))
+    if not model_tokens:
+        return str(pool[0])
+
+    best_path = None
+    best_score = -1
+    for cand in pool:
+        cand_tokens = set(_tokenize_model_name(cand.stem))
+        if not cand_tokens:
+            continue
+        overlap = len(model_tokens & cand_tokens)
+        # Penalize conflicting size/variant tokens (e.g., e2b vs e4b) when present on one side.
+        model_variants = {t for t in model_tokens if re.fullmatch(r"[eab]\d+[a-z]*|\d+[mb]", t)}
+        cand_variants = {t for t in cand_tokens if re.fullmatch(r"[eab]\d+[a-z]*|\d+[mb]", t)}
+        variant_mismatch = 0
+        if model_variants and cand_variants and not (model_variants & cand_variants):
+            variant_mismatch = 10
+        score = overlap * 10 - variant_mismatch - abs(len(cand_tokens) - len(model_tokens))
+        if score > best_score:
+            best_score = score
+            best_path = str(cand)
+
+    return best_path or ""
+
+
+def resolve_mmproj_path(settings_dict: dict) -> str:
+    """Resolve mmproj path automatically from mmproj_folder, falling back to explicit mmproj_path."""
+    if not bool(settings_dict.get("mmproj_enabled", True)):
+        return ""
+    folder = str(settings_dict.get("mmproj_folder") or "").strip()
+    model_path = str(settings_dict.get("model_path") or "").strip()
+    if folder:
+        matched = find_matching_mmproj(model_path, folder)
+        if matched:
+            return matched
+    explicit = str(settings_dict.get("mmproj_path") or "").strip()
+    return explicit
 
 
 def load_settings() -> dict:
@@ -213,6 +289,7 @@ THEME_PALETTES = {
     },
 }
 
+
 def apply_theme_tokens(theme_name: str) -> dict:
     """Apply a palette to module-level UI tokens and return the previous palette."""
     global BG_PAGE, BG_SIDEBAR, BG_BUBBLE_USER, BG_BUBBLE_AI, BG_INPUT
@@ -232,10 +309,93 @@ _inference_lock = threading.Lock()
 _llm_settings_snapshot: dict = {}
 
 
+# NULL-terminated device list used for "--device none". llama.cpp treats a non-NULL
+# list as "use only these devices", so a list holding just the terminator means
+# "no devices at all" (CPU only). Kept at module level so it outlives model loading.
+_NO_DEVICES = (ctypes.c_void_p * 1)(None)
+
+
+def _load_llama_cpu_only(llama_cls, **kwargs):
+    """Load a model with the equivalent of `--device none`.
+
+    llama-cpp-python's high-level Llama() doesn't expose `devices`, but the underlying
+    llama_model_params struct has it. Llama.__init__ builds that struct through
+    llama_cpp.llama_model_default_params(), so wrap it for the duration of the load.
+    """
+    import llama_cpp
+
+    original = llama_cpp.llama_model_default_params
+
+    def patched():
+        params = original()
+        params.devices = ctypes.cast(_NO_DEVICES, ctypes.c_void_p)
+        return params
+
+    llama_cpp.llama_model_default_params = patched
+    try:
+        try:
+            return llama_cls(offload_kqv=False, op_offload=False, **kwargs)
+        except TypeError:
+            # Older llama-cpp-python without the op_offload argument.
+            return llama_cls(offload_kqv=False, **kwargs)
+    finally:
+        llama_cpp.llama_model_default_params = original
+
+
+def _build_mmproj_chat_handler(mmproj_path: str, model_path: str = ""):
+    """Instantiate a multimodal chat handler from llama_cpp.llama_chat_format when available."""
+    mmproj_file = str(Path(mmproj_path).expanduser())
+    if not Path(mmproj_file).is_file():
+        raise RuntimeError(f"mmproj file not found: {mmproj_file}")
+    from llama_cpp import llama_chat_format
+
+    model_lower = Path(model_path).name.lower() if model_path else ""
+    handler_candidates = []
+    if "gemma" in model_lower:
+        handler_candidates.extend(["Gemma4ChatHandler", "Gemma3ChatHandler"])
+    handler_candidates.extend([
+        "Gemma4ChatHandler",
+        "MTMDChatHandler",
+        "Llava15ChatHandler",
+    ])
+
+    seen = set()
+    for name in handler_candidates:
+        if name in seen:
+            continue
+        seen.add(name)
+        handler_cls = getattr(llama_chat_format, name, None)
+        if handler_cls is None:
+            continue
+        for kw in (
+            {"clip_model_path": mmproj_file, "verbose": False},
+            {"clip_model_path": mmproj_file},
+            {"mmproj_path": mmproj_file, "verbose": False},
+            {"mmproj_path": mmproj_file},
+        ):
+            try:
+                return handler_cls(**kw)
+            except TypeError:
+                continue
+    raise RuntimeError(
+        "Your installed llama-cpp-python build does not expose a compatible multimodal chat handler for mmproj files."
+    )
+
+
 def get_llm(settings: dict):
     """Return a cached Llama instance, reloading when relevant settings change."""
     global _llm, _llm_settings_snapshot
-    relevant = {k: settings.get(k) for k in ("model_path", "mmproj_path", "n_ctx", "n_gpu_layers", "n_threads")}
+    effective_mmproj = resolve_mmproj_path(settings)
+    relevant = {
+        "model_path": settings.get("model_path"),
+        "mmproj_path": effective_mmproj,
+        "mmproj_enabled": bool(settings.get("mmproj_enabled", True)),
+        "n_ctx": settings.get("n_ctx"),
+        "n_gpu_layers": settings.get("n_gpu_layers"),
+        "n_parallel": settings.get("n_parallel", 1),
+        "cpu_only": settings.get("cpu_only"),
+        "n_threads": settings.get("n_threads"),
+    }
     if not settings.get("model_path"):
         raise RuntimeError("No model selected. Go to Settings → LLM → choose a model folder → select a model.")
     with _llm_lock:
@@ -244,13 +404,31 @@ def get_llm(settings: dict):
                 from llama_cpp import Llama
                 threads = settings.get("n_threads", 0)
                 n_threads_arg = threads if threads > 0 else None
-                new_llm = Llama(
+                cpu_only = bool(settings.get("cpu_only", False))
+                n_parallel = int(settings.get("n_parallel", 1))
+                chat_handler = _build_mmproj_chat_handler(effective_mmproj, settings["model_path"]) if effective_mmproj else None
+                kwargs = dict(
                     model_path=settings["model_path"],
                     n_ctx=int(settings["n_ctx"]),
-                    n_gpu_layers=int(settings["n_gpu_layers"]),
+                    n_gpu_layers=0 if cpu_only else int(settings["n_gpu_layers"]),
                     n_threads=n_threads_arg,
                     verbose=False,
                 )
+                if n_parallel > 1:
+                    kwargs["n_parallel"] = n_parallel
+                if chat_handler is not None:
+                    kwargs["chat_handler"] = chat_handler
+                try:
+                    if cpu_only:
+                        new_llm = _load_llama_cpu_only(Llama, **kwargs)
+                    else:
+                        new_llm = Llama(**kwargs)
+                except TypeError:
+                    kwargs.pop("n_parallel", None)
+                    if cpu_only:
+                        new_llm = _load_llama_cpu_only(Llama, **kwargs)
+                    else:
+                        new_llm = Llama(**kwargs)
                 old_llm = _llm
                 _llm = new_llm
                 _llm_settings_snapshot = relevant
@@ -1199,7 +1377,7 @@ def main(page: ft.Page):
 
     def _build_model_popup_items() -> list[ft.PopupMenuItem]:
         folder = settings.get("model_folder", "")
-        models = scan_gguf_models(folder) if folder else []
+        models = scan_gguf_models(folder, exclude_mmproj=True) if folder else []
         if not models:
             return [ft.Container(
                 content=ft.Text("No .gguf files found.\nSet folder in Settings.",
@@ -1608,8 +1786,9 @@ def main(page: ft.Page):
                     return None
 
             try:
-                if image_parts and not turn_settings.get("mmproj_path"):
-                    raise RuntimeError("Images/video require a vision-capable GGUF setup. Set a compatible LLaVA mmproj file in Settings → LLM.")
+                resolved_mmproj = resolve_mmproj_path(turn_settings)
+                if image_parts and not resolved_mmproj:
+                    raise RuntimeError("Images/video require a vision-capable GGUF setup. Enable mmproj and set a folder with a matching mmproj file in Settings → LLM.")
                 effort_level = turn_settings.get("effort", "Medium")
                 dynamic_max_tokens = int(turn_settings.get("max_tokens", 2048))
                 if effort_level == "Low":
@@ -1689,13 +1868,20 @@ def main(page: ft.Page):
                 _update_context_ring()
                 token_stats_popup.items = _build_token_popup_items()
                 page.update()
-                stream = await loop.run_in_executor(None, lambda: llm.create_chat_completion(
+                use_jinja = bool(turn_settings.get("use_jinja", True))
+                create_kwargs = dict(
                     messages=messages, stream=True,
                     temperature=float(turn_settings.get("temperature", 0.7)),
                     top_p=float(turn_settings.get("top_p", 0.95)),
                     repeat_penalty=float(turn_settings.get("repeat_penalty", 1.1)),
                     max_tokens=dynamic_max_tokens,
-                ))
+                    jinja=use_jinja,
+                )
+                try:
+                    stream = await loop.run_in_executor(None, lambda: llm.create_chat_completion(**create_kwargs))
+                except TypeError:
+                    create_kwargs.pop("jinja", None)
+                    stream = await loop.run_in_executor(None, lambda: llm.create_chat_completion(**create_kwargs))
                 iterator = iter(stream)
                 while not stop_event.is_set():
                     chunk = await loop.run_in_executor(None, next_chunk, iterator)
@@ -1912,7 +2098,7 @@ def main(page: ft.Page):
                 return
             settings["model_folder"] = folder
             _refresh_llm_model_list()
-            candidates = scan_gguf_models(folder)
+            candidates = scan_gguf_models(folder, exclude_mmproj=True)
             if candidates:
                 if len(candidates) == 1 and not settings.get("model_path"):
                     settings["model_path"] = str(candidates[0])
@@ -1921,6 +2107,7 @@ def main(page: ft.Page):
             else:
                 status_text.value = f"No .gguf models found in {folder}"
             save_settings(settings)
+            _rebuild_model_popup()
             switch_tab("settings")
             page.update()
         except Exception as exc:
@@ -1937,7 +2124,7 @@ def main(page: ft.Page):
     def _refresh_llm_model_list():
         llm_model_list_col.controls.clear()
         folder = settings.get("model_folder", "")
-        models = scan_gguf_models(folder) if folder else []
+        models = scan_gguf_models(folder, exclude_mmproj=True) if folder else []
         if not models:
             llm_model_list_col.controls.append(ft.Container(
                 content=ft.Text("No .gguf files found — check the folder path above.",
@@ -1999,9 +2186,9 @@ def main(page: ft.Page):
             key = e.control.data
             limits = {
                 "n_ctx": (512, 131072), "n_gpu_layers": (-1, 256),
-                "n_threads": (0, 256), "temperature": (0.0, 2.0),
-                "top_p": (0.0, 1.0), "repeat_penalty": (0.5, 2.0),
-                "max_tokens": (1, 32768),
+                "n_parallel": (1, 64), "n_threads": (0, 256),
+                "temperature": (0.0, 2.0), "top_p": (0.0, 1.0),
+                "repeat_penalty": (0.5, 2.0), "max_tokens": (1, 32768),
             }
             try:
                 orig = settings[key]
@@ -2018,6 +2205,89 @@ def main(page: ft.Page):
                 e.control.error_text = "Enter a valid number."
                 e.control.update()
 
+        # GPU offload controls: "CPU only" is the equivalent of `--device none`.
+        gpu_layers_field = num_field("GPU layers (-1 = all)", "n_gpu_layers")
+        gpu_layers_input = gpu_layers_field.controls[1]
+        gpu_layers_input.disabled = bool(s.get("cpu_only", False))
+
+        def _on_cpu_only(e):
+            on = bool(e.control.value)
+            settings["cpu_only"] = on
+            gpu_layers_input.disabled = on
+            gpu_layers_field.opacity = 0.5 if on else 1.0
+            page.update()
+
+        gpu_layers_field.opacity = 0.5 if s.get("cpu_only", False) else 1.0
+        cpu_only_col = ft.Column([
+            ft.Text("GPU offload", size=12, color=TEXT_SECONDARY, weight=ft.FontWeight.W_500),
+            ft.Switch(
+                value=bool(s.get("cpu_only", False)),
+                active_color=ACCENT, on_change=_on_cpu_only,
+                tooltip="Hide all GPUs from llama-cpp.",
+            ),
+        ], spacing=4)
+
+        mmproj_folder_field = ft.TextField(
+            value=str(s.get("mmproj_folder", "")), expand=True,
+            disabled=not bool(s.get("mmproj_enabled", True)),
+            hint_text="Folder containing mmproj .gguf files (auto-matched by model name)",
+            hint_style=ft.TextStyle(color=TEXT_HINT, size=12),
+            bgcolor=BG_INPUT, border=_styled_border(),
+            color=TEXT_PRIMARY, content_padding=ft.Padding(12, 12, 10, 10),
+            on_change=lambda e: settings.update({"mmproj_folder": e.control.value}),
+        )
+
+        mmproj_browse_btn = ft.OutlinedButton(
+            "Browse", icon=ft.Icons.FOLDER_OPEN,
+            disabled=not bool(s.get("mmproj_enabled", True)),
+        )
+
+        def _on_mmproj_enabled(e):
+            enabled = bool(e.control.value)
+            settings["mmproj_enabled"] = enabled
+            mmproj_folder_field.disabled = not enabled
+            mmproj_browse_btn.disabled = not enabled
+            page.update()
+
+        mmproj_enabled_col = ft.Column([
+            ft.Text("Enable mmproj", size=12, color=TEXT_SECONDARY, weight=ft.FontWeight.W_500),
+            ft.Switch(
+                value=bool(s.get("mmproj_enabled", True)),
+                active_color=ACCENT, on_change=_on_mmproj_enabled,
+                tooltip="Enable or disable multimodal projector (mmproj) loading.",
+            ),
+        ], spacing=4)
+
+        use_jinja_col = ft.Column([
+            ft.Text("Internal chat template (Jinja)", size=12, color=TEXT_SECONDARY, weight=ft.FontWeight.W_500),
+            ft.Switch(
+                value=bool(s.get("use_jinja", True)),
+                active_color=ACCENT,
+                on_change=lambda e: settings.update({"use_jinja": bool(e.control.value)}),
+                tooltip="Enable or disable the internal Jinja chat template.",
+            ),
+        ], spacing=4)
+
+        async def _select_mmproj_folder(_=None):
+            try:
+                initial_dir = (
+                    str(Path(settings.get("mmproj_folder", "")).expanduser())
+                    if settings.get("mmproj_folder")
+                    else (str(Path(settings.get("model_folder", "")).expanduser()) if settings.get("model_folder") else str(Path.home()))
+                )
+                folder = await asyncio.to_thread(_open_native_folder_dialog, initial_dir)
+                if not folder:
+                    return
+                settings["mmproj_folder"] = folder
+                mmproj_folder_field.value = folder
+                save_settings(settings)
+                page.update()
+            except Exception as exc:
+                status_text.value = f"Folder picker error: {exc}"
+                page.update()
+
+        mmproj_browse_btn.on_click = _select_mmproj_folder
+
         save_feedback = ft.Text("", size=12, color="#6bcf7f")
 
         def on_save(_):
@@ -2026,6 +2296,7 @@ def main(page: ft.Page):
             model_label.value = Path(mp).stem[:28] if mp else "No model"
             save_feedback.value = "Settings saved ✓"
             _refresh_llm_model_list()
+            _rebuild_model_popup()
             page.update()
 
         return ft.Container(
@@ -2040,22 +2311,35 @@ def main(page: ft.Page):
                         bgcolor=BG_INPUT, border=_styled_border(),
                         color=TEXT_PRIMARY, content_padding=ft.Padding(12, 12, 10, 10),
                         on_change=lambda e: (settings.update({"model_folder": e.control.value}),
-                                             _refresh_llm_model_list()),
+                                             _refresh_llm_model_list(),
+                                             _rebuild_model_popup()),
                     ),
                     ft.OutlinedButton("Browse", icon=ft.Icons.FOLDER_OPEN,
                                       on_click=select_model_folder),
                 ], spacing=8),
+                ft.Row([
+                    mmproj_enabled_col,
+                    use_jinja_col,
+                ], spacing=24, wrap=True, vertical_alignment=ft.CrossAxisAlignment.START),
+                ft.Text("Multimodal projector (mmproj) folder", size=12, color=TEXT_SECONDARY, weight=ft.FontWeight.W_500),
+                ft.Row([
+                    mmproj_folder_field,
+                    mmproj_browse_btn,
+                ], spacing=8),
                 ft.Text("GGUF models in folder", size=12, color=TEXT_SECONDARY, weight=ft.FontWeight.W_500),
                 llm_model_list_container,
                 ft.Row([num_field("Context length (n_ctx)", "n_ctx"),
-                        num_field("GPU layers (-1 = all)", "n_gpu_layers")], spacing=16),
-                ft.Row([num_field("CPU Threads (0 = Auto)", "n_threads")], spacing=16),
+                        gpu_layers_field,
+                        cpu_only_col], spacing=16, wrap=True,
+                       vertical_alignment=ft.CrossAxisAlignment.START),
+                ft.Row([num_field("CPU Threads (0 = Auto)", "n_threads"),
+                        num_field("Parallel limit", "n_parallel")], spacing=16, wrap=True),
                 ft.Divider(color=BORDER),
                 ft.Text("Generation", size=13, color=ACCENT, weight=ft.FontWeight.W_600),
                 ft.Row([num_field("Temperature", "temperature"),
-                        num_field("Top-p", "top_p")], spacing=16),
+                        num_field("Top-p", "top_p")], spacing=16, wrap=True),
                 ft.Row([num_field("Repeat penalty", "repeat_penalty"),
-                        num_field("Max tokens", "max_tokens")], spacing=16),
+                        num_field("Max tokens", "max_tokens")], spacing=16, wrap=True),
                 ft.Divider(color=BORDER),
                 ft.Text("System prompt", size=13, color=ACCENT, weight=ft.FontWeight.W_600),
                 ft.TextField(
@@ -2095,7 +2379,7 @@ def main(page: ft.Page):
                                 fonts.add(family)
             except (OSError, subprocess.SubprocessError):
                 pass
-        # Common local families provide sensible choices on macOS/Windows too.
+        # Common fonts for compatability.
         fonts.update({"Sans", "Serif", "Monospace", "Arial", "Helvetica",
                       "Times New Roman", "Georgia", "Verdana", "DejaVu Sans",
                       "Liberation Sans", "Noto Sans"})
@@ -2249,7 +2533,6 @@ def main(page: ft.Page):
             feedback.value = f"{theme_names[next_theme]} theme applied."
             page.update()
 
-        # Flet 0.80+ uses on_select for Dropdown selection events.
         font_dropdown.on_select = change_font
         size_dropdown.on_select = change_size
         theme_dropdown.on_select = change_theme
